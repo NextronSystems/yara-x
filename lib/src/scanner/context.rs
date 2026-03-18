@@ -766,7 +766,17 @@ impl ScanContext<'_, '_> {
         #[cfg(feature = "logging")]
         let mut atom_matches = 0_usize;
 
+        #[cfg(feature = "logging")]
+        let mut aho_corasick_start = self.clock.raw();
+        #[cfg(feature = "logging")]
+        let mut aho_corasick_duration: u64 = 0;
+
         for ac_match in ac.find_overlapping_iter(data) {
+            #[cfg(feature = "logging")]
+            {
+                aho_corasick_duration += self.clock.delta_as_nanos(aho_corasick_start, self.clock.raw());
+            }
+
             #[cfg(feature = "logging")]
             {
                 atom_matches += 1;
@@ -779,65 +789,175 @@ impl ScanContext<'_, '_> {
             let atom =
                 unsafe { atoms.get_unchecked(ac_match.pattern().as_usize()) };
 
-            // Subtract the backtrack value from the offset where the atom
-            // matched. If the result is negative the atom can't be inside
-            // the scanned data and therefore is not a possible match.
-            let atom_pos = if let Some(atom_pos) =
-                ac_match.start().checked_sub(atom.backtrack())
+            self.resolve_atom_match(atom, ac_match.start(), &mut vm, base, data, block_scanning_mode, filesize);
+            
+            #[cfg(feature = "logging")]
             {
-                atom_pos
-            } else {
-                continue;
+                aho_corasick_start = self.clock.raw();
+            }
+        }
+
+        #[cfg(feature = "logging")]
+        {
+            aho_corasick_duration += self.clock.delta_as_nanos(aho_corasick_start, self.clock.raw());
+        }
+
+        #[cfg(feature = "logging")]
+        log::info!("Atom matches: {}", atom_matches);
+
+        #[cfg(feature = "logging")]
+        {
+            log::info!("Aho-Corasick duration: {:?}", Duration::from_nanos(aho_corasick_duration));
+        }
+
+        Ok(())
+    }
+
+    fn resolve_atom_match(&mut self, atom: &SubPatternAtom, offset: usize, vm: &mut VM, base: usize, data: &[u8], block_scanning_mode: bool, filesize: i64) {
+        // Subtract the backtrack value from the offset where the atom
+        // matched. If the result is negative the atom can't be inside
+        // the scanned data and therefore is not a possible match.
+        let atom_pos = if let Some(atom_pos) =
+            offset.checked_sub(atom.backtrack())
+        {
+            atom_pos
+        } else {
+            return;
+        };
+
+        // Each atom belongs to a sub-pattern.
+        let sub_pattern_id = atom.sub_pattern_id();
+
+        // Each sub-pattern belongs to a pattern.
+        let (pattern_id, sub_pattern) =
+            &self.compiled_rules.get_sub_pattern(sub_pattern_id);
+
+        // Check if the potentially matching pattern has reached the
+        // maximum number of allowed matches. In that case continue without
+        // verifying the match.
+        if self.limit_reached.contains(pattern_id) {
+            return;
+        }
+
+        // If there are file size bounds associated to the pattern, but
+        // the currently scanned file does not satisfy them, no further
+        // confirmation is needed. The rule won't match regardless of
+        // whether the pattern matches or not. This is not done in block
+        // scanning mode as `filesize` is undefined in that mode.
+        if !block_scanning_mode
+            && let Some(bounds) =
+                self.compiled_rules.filesize_bounds(*pattern_id)
+            && !bounds.contains(filesize)
+        {
+            return;
+        }
+
+        #[cfg(feature = "rules-profiling")]
+        let verification_start = self.clock.raw();
+
+        // If the atom is exact no further verification is needed, except
+        // for making sure that the fullword requirements are met. An exact
+        // atom is enough to guarantee that the whole sub-pattern matched.
+        #[cfg(feature = "exact-atoms")]
+        if atom.is_exact() {
+            let flags = match sub_pattern {
+                SubPattern::Literal { flags, .. }
+                | SubPattern::LiteralChainHead { flags, .. }
+                | SubPattern::LiteralChainTail { flags, .. }
+                | SubPattern::Regexp { flags, .. }
+                | SubPattern::RegexpChainHead { flags, .. }
+                | SubPattern::RegexpChainTail { flags, .. } => flags,
+                _ => unreachable!(),
             };
 
-            // Each atom belongs to a sub-pattern.
-            let sub_pattern_id = atom.sub_pattern_id();
+            let match_range = atom_pos..atom_pos + atom.len();
 
-            // Each sub-pattern belongs to a pattern.
-            let (pattern_id, sub_pattern) =
-                &self.compiled_rules.get_sub_pattern(sub_pattern_id);
-
-            // Check if the potentially matching pattern has reached the
-            // maximum number of allowed matches. In that case continue without
-            // verifying the match.
-            if self.limit_reached.contains(pattern_id) {
-                continue;
+            if verify_full_word(data, &match_range, *flags, None) {
+                self.handle_sub_pattern_match(
+                    sub_pattern_id,
+                    sub_pattern,
+                    *pattern_id,
+                    Match::new(match_range).rebase(base),
+                );
             }
 
-            // If there are file size bounds associated to the pattern, but
-            // the currently scanned file does not satisfy them, no further
-            // confirmation is needed. The rule won't match regardless of
-            // whether the pattern matches or not. This is not done in block
-            // scanning mode as `filesize` is undefined in that mode.
-            if !block_scanning_mode
-                && let Some(bounds) =
-                    self.compiled_rules.filesize_bounds(*pattern_id)
-                && !bounds.contains(filesize)
-            {
-                continue;
+            return;
+        }
+
+        match sub_pattern {
+            SubPattern::Literal { pattern, flags, .. }
+            | SubPattern::LiteralChainHead { pattern, flags, .. }
+            | SubPattern::LiteralChainTail { pattern, flags, .. } => {
+                let pattern = self
+                    .compiled_rules
+                    .lit_pool()
+                    .get_bytes(*pattern)
+                    .unwrap();
+
+                if verify_literal_match(pattern, data, atom_pos, *flags) {
+                    self.handle_sub_pattern_match(
+                        sub_pattern_id,
+                        sub_pattern,
+                        *pattern_id,
+                        Match::new(atom_pos..atom_pos + pattern.len())
+                            .rebase(base),
+                    );
+                }
+            }
+            SubPattern::Regexp { flags, .. }
+            | SubPattern::RegexpChainHead { flags, .. }
+            | SubPattern::RegexpChainTail { flags, .. } => {
+                verify_regexp_match(
+                    vm,
+                    data,
+                    atom_pos,
+                    atom,
+                    *flags,
+                    |match_range| {
+                        self.handle_sub_pattern_match(
+                            sub_pattern_id,
+                            sub_pattern,
+                            *pattern_id,
+                            Match::new(match_range).rebase(base),
+                        );
+                    },
+                )
             }
 
-            #[cfg(feature = "rules-profiling")]
-            let verification_start = self.clock.raw();
+            SubPattern::Xor { pattern, flags } => {
+                let pattern = self
+                    .compiled_rules
+                    .lit_pool()
+                    .get_bytes(*pattern)
+                    .unwrap();
 
-            // If the atom is exact no further verification is needed, except
-            // for making sure that the fullword requirements are met. An exact
-            // atom is enough to guarantee that the whole sub-pattern matched.
-            #[cfg(feature = "exact-atoms")]
-            if atom.is_exact() {
-                let flags = match sub_pattern {
-                    SubPattern::Literal { flags, .. }
-                    | SubPattern::LiteralChainHead { flags, .. }
-                    | SubPattern::LiteralChainTail { flags, .. }
-                    | SubPattern::Regexp { flags, .. }
-                    | SubPattern::RegexpChainHead { flags, .. }
-                    | SubPattern::RegexpChainTail { flags, .. } => flags,
-                    _ => unreachable!(),
-                };
+                if let Some(key) =
+                    verify_xor_match(pattern, data, atom_pos, atom, *flags)
+                {
+                    self.handle_sub_pattern_match(
+                        sub_pattern_id,
+                        sub_pattern,
+                        *pattern_id,
+                        Match::new(atom_pos..atom_pos + pattern.len())
+                            .rebase(base)
+                            .xor_key(key),
+                    );
+                }
+            }
 
-                let match_range = atom_pos..atom_pos + atom.len();
-
-                if verify_full_word(data, &match_range, *flags, None) {
+            SubPattern::Base64 { pattern, padding }
+            | SubPattern::Base64Wide { pattern, padding } => {
+                if let Some(match_range) = verify_base64_match(
+                    self.compiled_rules
+                        .lit_pool()
+                        .get_bytes(*pattern)
+                        .unwrap(),
+                    data,
+                    (*padding).into(),
+                    atom_pos,
+                    None,
+                    matches!(sub_pattern, SubPattern::Base64Wide { .. }),
+                ) {
                     self.handle_sub_pattern_match(
                         sub_pattern_id,
                         sub_pattern,
@@ -845,157 +965,66 @@ impl ScanContext<'_, '_> {
                         Match::new(match_range).rebase(base),
                     );
                 }
-
-                continue;
             }
 
-            match sub_pattern {
-                SubPattern::Literal { pattern, flags, .. }
-                | SubPattern::LiteralChainHead { pattern, flags, .. }
-                | SubPattern::LiteralChainTail { pattern, flags, .. } => {
-                    let pattern = self
-                        .compiled_rules
+            SubPattern::CustomBase64 { pattern, alphabet, padding }
+            | SubPattern::CustomBase64Wide {
+                pattern,
+                alphabet,
+                padding,
+            } => {
+                let alphabet = self
+                    .compiled_rules
+                    .lit_pool()
+                    .get_str(*alphabet)
+                    .map(|alphabet| {
+                        // `Alphabet::new` validates the string again. This
+                        // is not really necessary as we already know that
+                        // the string represents a valid alphabet, it would
+                        // be better if we could use the private function
+                        // `Alphabet::from_str_unchecked`
+                        base64::alphabet::Alphabet::new(alphabet).unwrap()
+                    });
+
+                assert!(alphabet.is_some());
+
+                if let Some(match_range) = verify_base64_match(
+                    self.compiled_rules
                         .lit_pool()
                         .get_bytes(*pattern)
-                        .unwrap();
-
-                    if verify_literal_match(pattern, data, atom_pos, *flags) {
-                        self.handle_sub_pattern_match(
-                            sub_pattern_id,
-                            sub_pattern,
-                            *pattern_id,
-                            Match::new(atom_pos..atom_pos + pattern.len())
-                                .rebase(base),
-                        );
-                    }
-                }
-                SubPattern::Regexp { flags, .. }
-                | SubPattern::RegexpChainHead { flags, .. }
-                | SubPattern::RegexpChainTail { flags, .. } => {
-                    verify_regexp_match(
-                        &mut vm,
-                        data,
-                        atom_pos,
-                        atom,
-                        *flags,
-                        |match_range| {
-                            self.handle_sub_pattern_match(
-                                sub_pattern_id,
-                                sub_pattern,
-                                *pattern_id,
-                                Match::new(match_range).rebase(base),
-                            );
-                        },
-                    )
-                }
-
-                SubPattern::Xor { pattern, flags } => {
-                    let pattern = self
-                        .compiled_rules
-                        .lit_pool()
-                        .get_bytes(*pattern)
-                        .unwrap();
-
-                    if let Some(key) =
-                        verify_xor_match(pattern, data, atom_pos, atom, *flags)
-                    {
-                        self.handle_sub_pattern_match(
-                            sub_pattern_id,
-                            sub_pattern,
-                            *pattern_id,
-                            Match::new(atom_pos..atom_pos + pattern.len())
-                                .rebase(base)
-                                .xor_key(key),
-                        );
-                    }
-                }
-
-                SubPattern::Base64 { pattern, padding }
-                | SubPattern::Base64Wide { pattern, padding } => {
-                    if let Some(match_range) = verify_base64_match(
-                        self.compiled_rules
-                            .lit_pool()
-                            .get_bytes(*pattern)
-                            .unwrap(),
-                        data,
-                        (*padding).into(),
-                        atom_pos,
-                        None,
-                        matches!(sub_pattern, SubPattern::Base64Wide { .. }),
-                    ) {
-                        self.handle_sub_pattern_match(
-                            sub_pattern_id,
-                            sub_pattern,
-                            *pattern_id,
-                            Match::new(match_range).rebase(base),
-                        );
-                    }
-                }
-
-                SubPattern::CustomBase64 { pattern, alphabet, padding }
-                | SubPattern::CustomBase64Wide {
-                    pattern,
+                        .unwrap(),
+                    data,
+                    (*padding).into(),
+                    atom_pos,
                     alphabet,
-                    padding,
-                } => {
-                    let alphabet = self
-                        .compiled_rules
-                        .lit_pool()
-                        .get_str(*alphabet)
-                        .map(|alphabet| {
-                            // `Alphabet::new` validates the string again. This
-                            // is not really necessary as we already know that
-                            // the string represents a valid alphabet, it would
-                            // be better if we could use the private function
-                            // `Alphabet::from_str_unchecked`
-                            base64::alphabet::Alphabet::new(alphabet).unwrap()
-                        });
-
-                    assert!(alphabet.is_some());
-
-                    if let Some(match_range) = verify_base64_match(
-                        self.compiled_rules
-                            .lit_pool()
-                            .get_bytes(*pattern)
-                            .unwrap(),
-                        data,
-                        (*padding).into(),
-                        atom_pos,
-                        alphabet,
-                        matches!(
-                            sub_pattern,
-                            SubPattern::CustomBase64Wide { .. }
-                        ),
-                    ) {
-                        self.handle_sub_pattern_match(
-                            sub_pattern_id,
-                            sub_pattern,
-                            *pattern_id,
-                            Match::new(match_range).rebase(base),
-                        );
-                    }
+                    matches!(
+                        sub_pattern,
+                        SubPattern::CustomBase64Wide { .. }
+                    ),
+                ) {
+                    self.handle_sub_pattern_match(
+                        sub_pattern_id,
+                        sub_pattern,
+                        *pattern_id,
+                        Match::new(match_range).rebase(base),
+                    );
                 }
-            };
-
-            #[cfg(feature = "rules-profiling")]
-            {
-                let time_spent = self
-                    .clock
-                    .delta_as_nanos(verification_start, self.clock.raw());
-
-                self.time_spent_in_pattern
-                    .entry(*pattern_id)
-                    .and_modify(|t| {
-                        t.add_assign(time_spent);
-                    })
-                    .or_insert(time_spent);
             }
+        };
+
+        #[cfg(feature = "rules-profiling")]
+        {
+            let time_spent = self
+                .clock
+                .delta_as_nanos(verification_start, self.clock.raw());
+
+            self.time_spent_in_pattern
+                .entry(*pattern_id)
+                .and_modify(|t| {
+                    t.add_assign(time_spent);
+                })
+                .or_insert(time_spent);
         }
-
-        #[cfg(feature = "logging")]
-        log::info!("Atom matches: {}", atom_matches);
-
-        Ok(())
     }
 
     /// Search for patterns in the scanned data.
