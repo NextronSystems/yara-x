@@ -771,6 +771,10 @@ impl ScanContext<'_, '_> {
         #[cfg(feature = "logging")]
         let mut aho_corasick_duration: u64 = 0;
 
+        #[cfg(feature = "daachorse")]
+        let ac_atom_map = self.compiled_rules.ac_atom_map();
+
+        #[cfg(not(feature = "daachorse"))]
         for ac_match in ac.find_overlapping_iter(data) {
             #[cfg(feature = "logging")]
             {
@@ -790,7 +794,48 @@ impl ScanContext<'_, '_> {
                 unsafe { atoms.get_unchecked(ac_match.pattern().as_usize()) };
 
             self.resolve_atom_match(atom, ac_match.start(), &mut vm, base, data, block_scanning_mode, filesize);
-            
+
+            #[cfg(feature = "logging")]
+            {
+                aho_corasick_start = self.clock.raw();
+            }
+        }
+
+        #[cfg(feature = "daachorse")]
+        for ac_match in ac.find_overlapping_iter(data) {
+            #[cfg(feature = "logging")]
+            {
+                aho_corasick_duration += self.clock.delta_as_nanos(aho_corasick_start, self.clock.raw());
+            }
+
+            #[cfg(feature = "logging")]
+            {
+                atom_matches += 1;
+            }
+
+            if HEARTBEAT_COUNTER.load(Ordering::Relaxed) >= self.deadline {
+                return Err(ScanError::Timeout);
+            }
+
+            // daachorse uses deduplicated patterns. Expand the match back
+            // to all original atom indices that share this byte sequence.
+            let original_indices = unsafe {
+                ac_atom_map.get_unchecked(ac_match.value() as usize)
+            };
+
+            for &original_idx in original_indices {
+                let atom = unsafe { atoms.get_unchecked(original_idx) };
+                self.resolve_atom_match(
+                    atom,
+                    ac_match.start(),
+                    &mut vm,
+                    base,
+                    data,
+                    block_scanning_mode,
+                    filesize,
+                );
+            }
+
             #[cfg(feature = "logging")]
             {
                 aho_corasick_start = self.clock.raw();

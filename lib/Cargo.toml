@@ -79,6 +79,11 @@ protoc = []
 # This feature is enabled by default.
 linkme = ["dep:linkme"]
 
+# Uses daachorse (Double-Array Aho-Corasick) instead of the standard
+# aho-corasick crate for multi-pattern matching. This is an alternative
+# implementation that may offer different performance characteristics.
+daachorse = ["dep:daachorse"]
+
 # Enables debug logs.
 logging = ["dep:log", "dep:quanta"]
 
@@ -266,6 +271,7 @@ bitvec = { workspace = true }
 bstr = { workspace = true, features = ["serde"] }
 const-oid = { workspace = true, optional = true, features = ["db"] }
 crc32fast = { workspace = true, optional = true }
+daachorse = { workspace = true, optional = true }
 der-parser = { workspace = true, optional = true, features = ["bigint"] }
 digest = { workspace = true, optional = true }
 dsa = { workspace = true, optional = true }

@@ -33,6 +33,7 @@ resolver = "3"
 
 [workspace.dependencies]
 aho-corasick = "1.1.4"
+daachorse = "0.4.3"
 annotate-snippets = "0.12.13"
 anyhow = "1.0.102"
 hex = "0.4.3"

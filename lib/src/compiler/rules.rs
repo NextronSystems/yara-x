@@ -5,6 +5,7 @@ use std::slice::Iter;
 #[cfg(feature = "logging")]
 use std::time::Instant;
 
+#[cfg(not(feature = "daachorse"))]
 use aho_corasick::AhoCorasick;
 #[cfg(feature = "logging")]
 use log::*;
@@ -137,7 +138,25 @@ pub struct Rules {
     /// that we can use `#[serde(skip)]` on it because [`AhoCorasick`] doesn't
     /// implement the [`Default`] trait.
     #[serde(skip)]
+    #[cfg(not(feature = "daachorse"))]
     pub(in crate::compiler) ac: Option<AhoCorasick>,
+
+    /// When the `daachorse` feature is enabled, this holds the Double-Array
+    /// Aho-Corasick automaton instead of the standard one. The `u32` value
+    /// associated with each pattern is a deduplicated atom index that maps
+    /// back to the original atom indices via `ac_atom_map`.
+    #[serde(skip)]
+    #[cfg(feature = "daachorse")]
+    pub(in crate::compiler) ac: Option<daachorse::DoubleArrayAhoCorasick>,
+
+    /// When the `daachorse` feature is enabled, this maps each deduplicated
+    /// atom index (used as the value in the daachorse automaton) back to the
+    /// list of original atom indices in `self.atoms`. This is necessary because
+    /// daachorse requires unique patterns, so duplicate atoms are merged and
+    /// must be expanded back on match.
+    #[serde(skip)]
+    #[cfg(feature = "daachorse")]
+    pub(in crate::compiler) ac_atom_map: Vec<Vec<usize>>,
 
     /// Warnings that were produced while compiling these rules. These warnings
     /// are not serialized, rules that are obtained by deserializing previously
@@ -401,11 +420,76 @@ impl Rules {
 
     /// Returns the Aho-Corasick automaton that allows to search for pattern
     /// atoms.
+    #[cfg(not(feature = "daachorse"))]
     #[inline]
     pub(crate) fn ac_automaton(&self) -> &AhoCorasick {
         self.ac.as_ref().expect("Aho-Corasick automaton not compiled")
     }
 
+    /// Returns the daachorse Aho-Corasick automaton that allows to search for
+    /// pattern atoms.
+    #[cfg(feature = "daachorse")]
+    #[inline]
+    pub(crate) fn ac_automaton(
+        &self,
+    ) -> &daachorse::DoubleArrayAhoCorasick {
+        self.ac.as_ref().expect("Aho-Corasick automaton not compiled")
+    }
+
+    /// Returns the mapping from deduplicated atom indices (used as values in
+    /// the daachorse automaton) back to the original atom indices.
+    #[cfg(feature = "daachorse")]
+    #[inline]
+    pub(crate) fn ac_atom_map(&self) -> &[Vec<usize>] {
+        self.ac_atom_map.as_slice()
+    }
+
+    /// Logs atom statistics during automaton construction.
+    #[cfg(feature = "logging")]
+    fn log_atom_stats(&self) {
+        let mut num_atoms = [0_usize; 6];
+
+        for x in self.atoms.iter() {
+            match x.atom.len() {
+                atom_len @ 0..=4 => num_atoms[atom_len] += 1,
+                _ => num_atoms[num_atoms.len() - 1] += 1,
+            }
+
+            if x.atom.len() < 2 {
+                let (rule_id, pattern_ident_id) = self
+                    .get_rule_and_pattern_by_sub_pattern_id(x.sub_pattern_id)
+                    .unwrap();
+
+                let rule = self.get(rule_id);
+
+                info!(
+                    "Very short atom in pattern `{}` in rule `{}:{}` (length: {})",
+                    self.ident_pool.get(pattern_ident_id).unwrap(),
+                    self.ident_pool
+                        .get(rule.namespace_ident_id)
+                        .unwrap(),
+                    self.ident_pool.get(rule.ident_id).unwrap(),
+                    x.atom.len()
+                );
+            }
+        }
+
+        info!("Number of rules: {}", self.num_rules());
+        info!("Number of patterns: {}", self.num_patterns());
+        info!(
+            "Number of anchored sub-patterns: {}",
+            self.anchored_sub_patterns.len()
+        );
+        info!("Number of atoms: {}", self.atoms.len());
+        info!("Atoms with len = 0: {}", num_atoms[0]);
+        info!("Atoms with len = 1: {}", num_atoms[1]);
+        info!("Atoms with len = 2: {}", num_atoms[2]);
+        info!("Atoms with len = 3: {}", num_atoms[3]);
+        info!("Atoms with len = 4: {}", num_atoms[4]);
+        info!("Atoms with len > 4: {}", num_atoms[5]);
+    }
+
+    #[cfg(not(feature = "daachorse"))]
     pub(crate) fn build_ac_automaton(&mut self) {
         if self.ac.is_some() {
             return;
@@ -414,40 +498,7 @@ impl Rules {
         #[cfg(feature = "logging")]
         let start = Instant::now();
 
-        #[cfg(feature = "logging")]
-        let mut num_atoms = [0_usize; 6];
-
-        let atoms = self.atoms.iter().map(|x| {
-            #[cfg(feature = "logging")]
-            {
-                match x.atom.len() {
-                    atom_len @ 0..=4 => num_atoms[atom_len] += 1,
-                    _ => num_atoms[num_atoms.len() - 1] += 1,
-                }
-
-                if x.atom.len() < 2 {
-                    let (rule_id, pattern_ident_id) = self
-                        .get_rule_and_pattern_by_sub_pattern_id(
-                            x.sub_pattern_id,
-                        )
-                        .unwrap();
-
-                    let rule = self.get(rule_id);
-
-                    info!(
-                            "Very short atom in pattern `{}` in rule `{}:{}` (length: {})",
-                            self.ident_pool.get(pattern_ident_id).unwrap(),
-                            self.ident_pool
-                                .get(rule.namespace_ident_id)
-                                .unwrap(),
-                            self.ident_pool.get(rule.ident_id).unwrap(),
-                            x.atom.len()
-                        );
-                }
-            }
-
-            x.atom.as_ref()
-        });
+        let atoms = self.atoms.iter().map(|x| x.atom.as_ref());
 
         self.ac = Some(
             AhoCorasick::new(atoms)
@@ -460,20 +511,59 @@ impl Rules {
                 "Aho-Corasick automaton build time: {:?}",
                 Instant::elapsed(&start)
             );
+            self.log_atom_stats();
+        }
+    }
 
-            info!("Number of rules: {}", self.num_rules());
-            info!("Number of patterns: {}", self.num_patterns());
+    #[cfg(feature = "daachorse")]
+    pub(crate) fn build_ac_automaton(&mut self) {
+        if self.ac.is_some() {
+            return;
+        }
+
+        #[cfg(feature = "logging")]
+        let start = Instant::now();
+
+        // daachorse requires unique patterns. Deduplicate atoms by their byte
+        // content and build a reverse mapping so that each deduplicated pattern
+        // can be expanded back to all original atom indices on match.
+        let mut seen: rustc_hash::FxHashMap<&[u8], u32> =
+            rustc_hash::FxHashMap::default();
+        let mut atom_map: Vec<Vec<usize>> = Vec::new();
+        let mut unique_patterns: Vec<(&[u8], u32)> = Vec::new();
+
+        for (original_idx, x) in self.atoms.iter().enumerate() {
+            let bytes = x.atom.as_ref();
+            let dedup_id = if let Some(&id) = seen.get(bytes) {
+                id
+            } else {
+                let id = atom_map.len() as u32;
+                seen.insert(bytes, id);
+                atom_map.push(Vec::new());
+                unique_patterns.push((bytes, id));
+                id
+            };
+            atom_map[dedup_id as usize].push(original_idx);
+        }
+
+        self.ac = Some(
+            daachorse::DoubleArrayAhoCorasick::with_values(unique_patterns)
+                .expect("failed to build daachorse automaton"),
+        );
+        self.ac_atom_map = atom_map;
+
+        #[cfg(feature = "logging")]
+        {
             info!(
-                "Number of anchored sub-patterns: {}",
-                self.anchored_sub_patterns.len()
+                "Aho-Corasick automaton build time: {:?}",
+                Instant::elapsed(&start)
             );
-            info!("Number of atoms: {}", self.atoms.len());
-            info!("Atoms with len = 0: {}", num_atoms[0]);
-            info!("Atoms with len = 1: {}", num_atoms[1]);
-            info!("Atoms with len = 2: {}", num_atoms[2]);
-            info!("Atoms with len = 3: {}", num_atoms[3]);
-            info!("Atoms with len = 4: {}", num_atoms[4]);
-            info!("Atoms with len > 4: {}", num_atoms[5]);
+            info!(
+                "Deduplicated atoms: {} -> {} unique",
+                self.atoms.len(),
+                self.ac_atom_map.len()
+            );
+            self.log_atom_stats();
         }
     }
 

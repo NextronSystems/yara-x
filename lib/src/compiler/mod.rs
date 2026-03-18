@@ -793,6 +793,8 @@ impl<'a> Compiler<'a> {
             compiled_wasm_mod: Some(compiled_wasm_mod),
             relaxed_re_syntax: self.relaxed_re_syntax,
             ac: None,
+            #[cfg(feature = "daachorse")]
+            ac_atom_map: Vec::new(),
             num_patterns: self.next_pattern_id.0 as usize,
             ident_pool: self.ident_pool,
             regexp_pool: self.regexp_pool,
