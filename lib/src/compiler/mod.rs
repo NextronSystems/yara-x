@@ -8,6 +8,7 @@ use std::cell::RefCell;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 #[cfg(feature = "logging")]
@@ -327,16 +328,18 @@ pub struct Compiler<'a> {
     /// function name (e.g: `my_module.my_struct.my_func@ii@i`)
     wasm_exports: FxHashMap<String, FunctionId>,
 
-    /// Map that associates a `PatternId` to a certain filesize bound.
+    /// Vector with all file size bounds for Patterns. A [`PatternId`]
+    /// is an index in this vector.
     ///
     /// A condition like `filesize < 1000 and $a` only matches if `filesize`
     /// is less than 1000. Therefore, the pattern `$a` does not need be
     /// checked for files of size 1000 bytes or larger.
     ///
-    /// In this case, the map will contain an entry associating `$a` to a
-    /// `FilesizeBounds` value like:
+    /// In this case, the vector will contain an Option with a `FilesizeBounds`
+    /// value like:
+    ///
     /// `FilesizeBounds{start: Bound::Unbounded, end: Bound:Excluded(1000)}`.
-    filesize_bounds: FxHashMap<PatternId, FilesizeBounds>,
+    filesize_bounds: Vec<FilesizeBounds>,
 
     /// A vector with all the rules that has been compiled. A [`RuleId`] is
     /// an index in this vector.
@@ -494,7 +497,7 @@ impl<'a> Compiler<'a> {
             ignored_modules: FxHashSet::default(),
             banned_modules: FxHashMap::default(),
             ignored_rules: FxHashMap::default(),
-            filesize_bounds: FxHashMap::default(),
+            filesize_bounds: Vec::new(),
             root_struct: Struct::new().make_root(),
             report_builder: ReportBuilder::new(),
             lit_pool: BStringPool::new(),
@@ -1201,8 +1204,7 @@ impl Compiler<'_> {
         self.patterns
             .retain(|_, pattern_id| *pattern_id < snapshot.next_pattern_id);
 
-        self.filesize_bounds
-            .retain(|pattern_id, _| *pattern_id < snapshot.next_pattern_id);
+        self.filesize_bounds.truncate(usize::from(snapshot.next_pattern_id));
     }
 
     /// Returns true if the bytes in the slice are all 0x00, 0x90, or 0xff.
@@ -1696,6 +1698,7 @@ impl Compiler<'_> {
                         self.next_pattern_id.incr(1);
                         pending_patterns.insert(pattern_id);
                         entry.insert(pattern_id);
+                        self.filesize_bounds.insert(usize::from(pattern_id), filesize_bounds.clone());
                         pattern_id
                     }
                 };
@@ -1764,17 +1767,6 @@ impl Compiler<'_> {
                         }
                     }
                 };
-                if !filesize_bounds.unbounded()
-                    && self
-                        .filesize_bounds
-                        .insert(*pattern_id, filesize_bounds.clone())
-                        .is_some()
-                {
-                    // This should not happen.
-                    panic!(
-                        "modifying the file size bounds of an existing pattern"
-                    )
-                }
                 pending_patterns.remove(pattern_id);
             }
         }

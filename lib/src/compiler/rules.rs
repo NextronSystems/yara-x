@@ -96,18 +96,17 @@ pub struct Rules {
     /// where the sub-pattern belongs to.
     pub(in crate::compiler) sub_patterns: Vec<(PatternId, SubPattern)>,
 
-    /// Map that associates a `PatternId` to a certain file size bound.
+    /// Vector with all file size bounds for Patterns. A [`PatternId`]
+    /// is an index in this vector.
     ///
     /// A condition like `filesize < 1000 and $a` only matches if `filesize`
     /// is less than 1000. Therefore, the pattern `$a` does not need be
     /// checked for files of size 1000 bytes or larger.
     ///
-    /// In this case, the map will contain an entry associating `$a` to a
-    /// `FilesizeBounds` value like:
+    /// In this case, the vector will contain a `FilesizeBounds` value like:
     ///
     /// `FilesizeBounds{start: Bound::Unbounded, end: Bound:Excluded(1000)}`.
-    pub(in crate::compiler) filesize_bounds:
-        FxHashMap<PatternId, FilesizeBounds>,
+    pub(in crate::compiler) filesize_bounds: Vec<FilesizeBounds>,
 
     /// Vector that contains the [`SubPatternId`] for sub-patterns that can
     /// match only at a fixed offset within the scanned data. These sub-patterns
@@ -595,10 +594,8 @@ impl Rules {
 
     #[inline]
     pub(crate) fn filesize_bounds(
-        &self,
-        pattern_id: PatternId,
-    ) -> Option<&FilesizeBounds> {
-        self.filesize_bounds.get(&pattern_id)
+        &self) -> &[FilesizeBounds] {
+        self.filesize_bounds.as_slice()
     }
 }
 

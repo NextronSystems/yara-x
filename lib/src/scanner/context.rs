@@ -23,8 +23,7 @@ use regex_automata::meta::Regex;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::compiler::{
-    NamespaceId, PatternId, RegexpId, RuleId, Rules, SubPattern,
-    SubPatternAtom, SubPatternFlags, SubPatternId,
+    FilesizeBounds, NamespaceId, PatternId, RegexpId, RuleId, Rules, SubPattern, SubPatternAtom, SubPatternFlags, SubPatternId
 };
 use crate::errors::VariableError;
 use crate::re::Action;
@@ -761,6 +760,7 @@ impl ScanContext<'_, '_> {
 
         let ac = self.compiled_rules.ac_automaton();
         let atoms = self.compiled_rules.atoms();
+        let fs_bounds = self.compiled_rules.filesize_bounds();
         let filesize = self.get_filesize();
 
         #[cfg(feature = "logging")]
@@ -793,7 +793,7 @@ impl ScanContext<'_, '_> {
             let atom =
                 unsafe { atoms.get_unchecked(ac_match.pattern().as_usize()) };
 
-            self.resolve_atom_match(atom, ac_match.start(), &mut vm, base, data, block_scanning_mode, filesize);
+            self.resolve_atom_match(atom, fs_bounds, ac_match.start(), &mut vm, base, data, block_scanning_mode, filesize);
 
             #[cfg(feature = "logging")]
             {
@@ -827,6 +827,7 @@ impl ScanContext<'_, '_> {
                 let atom = unsafe { atoms.get_unchecked(original_idx) };
                 self.resolve_atom_match(
                     atom,
+                    fs_bounds,
                     ac_match.start(),
                     &mut vm,
                     base,
@@ -858,7 +859,7 @@ impl ScanContext<'_, '_> {
         Ok(())
     }
 
-    fn resolve_atom_match(&mut self, atom: &SubPatternAtom, offset: usize, vm: &mut VM, base: usize, data: &[u8], block_scanning_mode: bool, filesize: i64) {
+    fn resolve_atom_match(&mut self, atom: &SubPatternAtom, fs_bounds: &[FilesizeBounds], offset: usize, vm: &mut VM, base: usize, data: &[u8], block_scanning_mode: bool, filesize: i64) {
         // Subtract the backtrack value from the offset where the atom
         // matched. If the result is negative the atom can't be inside
         // the scanned data and therefore is not a possible match.
@@ -890,9 +891,7 @@ impl ScanContext<'_, '_> {
         // whether the pattern matches or not. This is not done in block
         // scanning mode as `filesize` is undefined in that mode.
         if !block_scanning_mode
-            && let Some(bounds) =
-                self.compiled_rules.filesize_bounds(*pattern_id)
-            && !bounds.contains(filesize)
+            && unsafe { !fs_bounds.get_unchecked(usize::from(*pattern_id)).contains(filesize) }
         {
             return;
         }
